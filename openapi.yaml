@@ -1,0 +1,740 @@
+openapi: 3.0.3
+info:
+  title: Missouri Contractor License Verification API
+  description: >
+    Look up whether a business is currently licensed as a contractor in Missouri, verified
+    directly against public government records from St. Louis City, St. Louis County, Kansas
+    City, Springfield, and St. Charles County. Missouri has no unified state-level general
+    contractor license, so this data is assembled from five separate local government sources
+    -- coverage no national contractor-license API currently offers. Includes a
+    recently-added feed for tracking new activity on a polling schedule, address-based permit
+    and property-ownership/assessment search, OSHA safety-violation history and SAM.gov federal
+    exclusion (debarment) lookup as compliance risk-signal enrichments, and a coverage endpoint
+    for verifying real record counts and refresh freshness.
+  version: "1.0.0"
+servers:
+  - url: https://missouri-contractor-check.drsbaitzo.workers.dev
+paths:
+  /api/v1/search-contractors:
+    get:
+      summary: Search Missouri contractors by business name
+      description: >
+        Fuzzy-matches a business name against contractor and license records collected from
+        Missouri government sources, optionally scoped to specific jurisdictions. Provide
+        either `q` or `license_number` (not both required).
+      parameters:
+        - name: q
+          in: query
+          required: false
+          description: Business name to search for (at least 2 characters). Required unless license_number is set.
+          schema:
+            type: string
+            minLength: 2
+          example: Smith Electric
+        - name: license_number
+          in: query
+          required: false
+          description: >
+            Exact license number to look up directly, for a buyer who already has one (e.g. from
+            an applicant's own paperwork) rather than a business name. Not guaranteed globally
+            unique across all 5 jurisdictions, so this can still return more than one contractor.
+          schema:
+            type: string
+          example: CLCL10064498-06-2026
+        - name: jurisdiction
+          in: query
+          required: false
+          description: >
+            Comma-separated jurisdiction codes to restrict results to. Omit to search all
+            covered jurisdictions.
+          schema:
+            type: string
+          example: stl_city,kansas_city
+      responses:
+        "200":
+          description: Matching contractors and their license records.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  results:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ContractorResult"
+        "400":
+          description: Missing or invalid query parameter.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid RapidAPI proxy secret.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Internal error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/v1/new-contractors:
+    get:
+      summary: Recently added Missouri contractor licenses
+      description: >
+        Returns license records that newly appeared in our records since a given date --
+        useful for polling on a schedule (daily/weekly) to catch new activity rather than
+        re-querying by name. Important: `first_seen_at` reflects when our pipeline first saw
+        the record, not a government-stamped issue date -- none of the five source jurisdictions
+        expose a true issue date. Results are capped at 500 per request and can never reach
+        earlier than 2026-08-11 (the day after this dataset's one-time initial backfill
+        completed across all five jurisdictions), since anything before that date is backfill,
+        not a real new-issuance signal.
+      parameters:
+        - name: since
+          in: query
+          required: false
+          description: >
+            ISO 8601 date/time. Defaults to 7 days ago. Clamped to no earlier than 2026-08-11.
+          schema:
+            type: string
+            format: date-time
+          example: "2026-08-13T00:00:00Z"
+        - name: jurisdiction
+          in: query
+          required: false
+          description: >
+            Comma-separated jurisdiction codes to restrict results to. Omit to include all
+            covered jurisdictions.
+          schema:
+            type: string
+          example: stl_city,kansas_city
+      responses:
+        "200":
+          description: License records first seen since the given date.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  since:
+                    type: string
+                    format: date-time
+                  results:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/NewContractorResult"
+        "400":
+          description: Invalid 'since' parameter.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid RapidAPI proxy secret.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Internal error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/v1/search-permits-by-address:
+    get:
+      summary: Search permit history by address
+      description: >
+        Answers a different question than name-based search: "who pulled permits at this
+        address" rather than "is this contractor licensed" -- useful for title companies, real
+        estate due diligence, or insurers checking prior work history on a property. Currently
+        only Kansas City and St. Louis County have permit history data.
+      parameters:
+        - name: q
+          in: query
+          required: true
+          description: Street address to search for (at least 4 characters).
+          schema:
+            type: string
+            minLength: 4
+          example: 123 Main St
+        - name: jurisdiction
+          in: query
+          required: false
+          description: Comma-separated jurisdiction codes to restrict results to.
+          schema:
+            type: string
+          example: kansas_city
+      responses:
+        "200":
+          description: Matching permit records, ranked by address similarity.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  results:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/PermitResult"
+        "400":
+          description: Missing or invalid query parameter.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid RapidAPI proxy secret.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Internal error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/v1/contractor/{id}:
+    get:
+      summary: Direct contractor lookup by id
+      description: >
+        Fetches a single contractor's current license and permit records by contractor_id, for a
+        buyer who already has an id from a prior search-contractors or new-contractors call and
+        wants a fresh, single-record re-check.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: contractor_id, as returned by other endpoints.
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The contractor's current record.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ContractorDetail"
+        "400":
+          description: Invalid contractor id.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid RapidAPI proxy secret.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: No contractor found for that id.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Internal error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/v1/coverage:
+    get:
+      summary: Coverage and freshness stats
+      description: >
+        Per-jurisdiction license/permit record counts and the last successful scrape timestamp
+        per source -- verify real coverage and refresh cadence directly rather than taking it on
+        faith.
+      responses:
+        "200":
+          description: Coverage and freshness stats.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CoverageResponse"
+        "401":
+          description: Missing or invalid RapidAPI proxy secret.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Internal error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/v1/property-records:
+    get:
+      summary: Property ownership and assessment lookup by address
+      description: >
+        Answers a different question from permit search: "who owns this property and what's it
+        assessed/taxed at" rather than "who pulled permits here." Currently covers St. Louis City
+        and Jackson County (Kansas City); more jurisdictions may be added.
+      parameters:
+        - name: q
+          in: query
+          required: true
+          description: Street address to search for (at least 4 characters).
+          schema:
+            type: string
+            minLength: 4
+          example: 801 Locust St
+        - name: jurisdiction
+          in: query
+          required: false
+          description: Comma-separated jurisdiction codes to restrict results to.
+          schema:
+            type: string
+          example: stl_city
+      responses:
+        "200":
+          description: Matching property records, ranked by address similarity.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  results:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/PropertyResult"
+        "400":
+          description: Missing or invalid query parameter.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid RapidAPI proxy secret.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Internal error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/v1/osha-violations:
+    get:
+      summary: OSHA safety inspection/violation history by establishment name
+      description: >
+        A risk-signal enrichment, not a Missouri-specific source -- this is federally centralized
+        data from the Department of Labor, scoped to Missouri establishments. Complements license
+        verification: "is this contractor licensed" plus "has this contractor had OSHA safety
+        violations." violation_count and total_penalty are computed from each citation's most
+        recent recorded status/penalty, not summed across every historical status change on a
+        citation.
+      parameters:
+        - name: q
+          in: query
+          required: true
+          description: Establishment name to search for (at least 2 characters).
+          schema:
+            type: string
+            minLength: 2
+          example: Superior Electric
+      responses:
+        "200":
+          description: Matching OSHA inspection records, ranked by name similarity.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  results:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/OshaResult"
+        "400":
+          description: Missing or invalid query parameter.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid RapidAPI proxy secret.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Internal error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/v1/sam-exclusions:
+    get:
+      summary: SAM.gov federal exclusion (debarment) lookup by name
+      description: >
+        A compliance risk-signal enrichment, not a Missouri-specific source -- federally
+        centralized data from GSA's SAM.gov, scoped to Missouri records. Answers "is this business
+        or individual federally excluded from contracts/assistance," complementing license
+        verification and OSHA history for the same compliance-minded buyers.
+      parameters:
+        - name: q
+          in: query
+          required: true
+          description: Business or individual name to search for (at least 2 characters).
+          schema:
+            type: string
+            minLength: 2
+          example: Superior Electric
+      responses:
+        "200":
+          description: Matching exclusion records, ranked by name similarity.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  results:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/SamExclusionResult"
+        "400":
+          description: Missing or invalid query parameter.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid RapidAPI proxy secret.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Internal error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+components:
+  schemas:
+    ContractorResult:
+      type: object
+      properties:
+        contractor_id:
+          type: string
+          format: uuid
+        business_name:
+          type: string
+        phone:
+          type: string
+          nullable: true
+        address:
+          type: string
+          nullable: true
+        city:
+          type: string
+          nullable: true
+        licenses:
+          type: array
+          items:
+            $ref: "#/components/schemas/License"
+    License:
+      type: object
+      properties:
+        jurisdiction:
+          type: string
+          description: >
+            One of: stl_city, stl_county, kansas_city, springfield, st_charles_county.
+        license_type:
+          type: string
+        license_number:
+          type: string
+          nullable: true
+        status:
+          type: string
+          description: One of active, expired, unknown.
+        last_checked_at:
+          type: string
+          format: date-time
+        insurance_bond_status:
+          type: string
+          nullable: true
+          description: >
+            Only populated for st_charles_county records, where the source exposes it directly.
+            Null everywhere else.
+    NewContractorResult:
+      type: object
+      properties:
+        contractor_id:
+          type: string
+          format: uuid
+        business_name:
+          type: string
+        phone:
+          type: string
+          nullable: true
+        address:
+          type: string
+          nullable: true
+        city:
+          type: string
+          nullable: true
+        jurisdiction:
+          type: string
+        license_type:
+          type: string
+        license_number:
+          type: string
+          nullable: true
+        status:
+          type: string
+          description: One of active, expired, unknown.
+        insurance_bond_status:
+          type: string
+          nullable: true
+          description: Only populated for st_charles_county records. Null everywhere else.
+        first_seen_at:
+          type: string
+          format: date-time
+          description: When this record first appeared in our data, not a government issue date.
+    PermitResult:
+      type: object
+      properties:
+        contractor_id:
+          type: string
+          format: uuid
+          nullable: true
+        business_name:
+          type: string
+          nullable: true
+        phone:
+          type: string
+          nullable: true
+        jurisdiction:
+          type: string
+        permit_number:
+          type: string
+          nullable: true
+          description: The real government-issued permit number, where the source provides one.
+        address:
+          type: string
+          nullable: true
+        issue_date:
+          type: string
+          format: date
+          nullable: true
+        project_type:
+          type: string
+          nullable: true
+        similarity:
+          type: number
+          nullable: true
+          description: Address match confidence, 0-1.
+    PropertyResult:
+      type: object
+      properties:
+        parcel_id:
+          type: string
+        jurisdiction:
+          type: string
+        address:
+          type: string
+          nullable: true
+        owner_name:
+          type: string
+          nullable: true
+        owner_address:
+          type: string
+          nullable: true
+        owner_city:
+          type: string
+          nullable: true
+        owner_state:
+          type: string
+          nullable: true
+        owner_zip:
+          type: string
+          nullable: true
+        assessed_total:
+          type: number
+          nullable: true
+        tax_amount:
+          type: number
+          nullable: true
+        tax_balance_due:
+          type: number
+          nullable: true
+        zoning:
+          type: string
+          nullable: true
+        year_built:
+          type: integer
+          nullable: true
+        similarity:
+          type: number
+          nullable: true
+          description: Address match confidence, 0-1.
+    SamExclusionResult:
+      type: object
+      properties:
+        entity_name:
+          type: string
+          nullable: true
+        classification_type:
+          type: string
+          nullable: true
+          description: One of Individual, Firm, Vessel, Special Entity Designation.
+        exclusion_type:
+          type: string
+          nullable: true
+        exclusion_program:
+          type: string
+          nullable: true
+        excluding_agency_name:
+          type: string
+          nullable: true
+        city:
+          type: string
+          nullable: true
+        state:
+          type: string
+          nullable: true
+        activate_date:
+          type: string
+          format: date
+          nullable: true
+        termination_date:
+          type: string
+          format: date
+          nullable: true
+        record_status:
+          type: string
+          nullable: true
+        similarity:
+          type: number
+          nullable: true
+          description: Name match confidence, 0-1.
+    OshaResult:
+      type: object
+      properties:
+        activity_nr:
+          type: string
+          description: OSHA's unique inspection identifier.
+        establishment_name:
+          type: string
+          nullable: true
+        address:
+          type: string
+          nullable: true
+        city:
+          type: string
+          nullable: true
+        state:
+          type: string
+          nullable: true
+        zip:
+          type: string
+          nullable: true
+        inspection_type:
+          type: string
+          nullable: true
+        open_date:
+          type: string
+          format: date
+          nullable: true
+        close_date:
+          type: string
+          format: date
+          nullable: true
+        violation_count:
+          type: integer
+        total_penalty:
+          type: number
+          nullable: true
+        similarity:
+          type: number
+          nullable: true
+          description: Name match confidence, 0-1.
+    ContractorDetail:
+      type: object
+      properties:
+        contractor_id:
+          type: string
+          format: uuid
+        business_name:
+          type: string
+        phone:
+          type: string
+          nullable: true
+        address:
+          type: string
+          nullable: true
+        city:
+          type: string
+          nullable: true
+        licenses:
+          type: array
+          items:
+            $ref: "#/components/schemas/License"
+        permits:
+          type: array
+          items:
+            type: object
+            properties:
+              jurisdiction:
+                type: string
+              permit_number:
+                type: string
+                nullable: true
+              address:
+                type: string
+                nullable: true
+              issue_date:
+                type: string
+                format: date
+                nullable: true
+              project_type:
+                type: string
+                nullable: true
+    CoverageResponse:
+      type: object
+      properties:
+        jurisdictions:
+          type: array
+          items:
+            type: object
+            properties:
+              jurisdiction:
+                type: string
+              license_count:
+                type: integer
+              permit_count:
+                type: integer
+              property_count:
+                type: integer
+        osha_inspection_count:
+          type: integer
+          description: Statewide OSHA inspection record count, not scoped to a single jurisdiction.
+        sam_exclusion_count:
+          type: integer
+          description: Statewide SAM.gov exclusion record count, not scoped to a single jurisdiction.
+        last_successful_scrapes:
+          type: array
+          items:
+            type: object
+            properties:
+              source:
+                type: string
+              last_success_at:
+                type: string
+                format: date-time
+                nullable: true
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
